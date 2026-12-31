@@ -1,5 +1,3 @@
-"""Adaptive ETAC for versioned retrieval. See docs/search.md for the protocol."""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -19,7 +17,6 @@ __all__ = ["recover"]
 
 @contextmanager
 def _temporary(db, name):
-    # Savepoint names are internal constants. Never commit a search branch.
     db.execute(f"SAVEPOINT {name}")
     try:
         yield
@@ -36,7 +33,6 @@ def _check_queries(queries):
 
 
 class _Readers:
-    """Bind follow-ups once to the first read of the broad update."""
 
     def __init__(self, first, continuations):
         self.first = first
@@ -50,11 +46,9 @@ class _Readers:
             self.observed = fingerprint
             queries = self.continuations
             if callable(queries):
-                # The callback receives its own copy, never the checkpoint connection.
                 queries = _check_queries(queries(deepcopy(first)))
             self.queries = queries
         if fingerprint != self.observed:
-            # These continuations have no evidence for a different first read.
             return [fingerprint], [first]
         skip = [r["key"] for r in first]
         rows = [first] + [store.find(db, q, 2, skip) for q in self.queries]
@@ -62,7 +56,6 @@ class _Readers:
 
 
 class _JointSearch:
-    """Charge the broad anchor, reuse only the pinned prefix and exact trials."""
 
     def __init__(self, db, task, readers):
         self.db, self.task, self.readers = db, task, readers
@@ -181,14 +174,6 @@ def recover(
     limit: int = 6,
     protected: Mapping[str, str] | None = None,
 ) -> dict:
-    """Recover versioned documents in an isolated in-memory SQLite database.
-
-    Each document needs string fields "title" and "text". Supply follow-up queries
-    as strings in a sequence or a one-shot callback given the full first read.
-    The returned plan, trace and receipt distinguish trial and committed writes.
-    Pass method="TraceGuard" to disable deletion search or "Full" to apply all
-    updates. The limit counts probes after the broad anchor, including cache hits.
-    """
     if method not in ("MSCR", "TraceGuard", "Full"):
         raise ValueError("unknown recovery method")
     if type(limit) is not int or limit < 1:

@@ -1,3 +1,1 @@
-# No external packages are required for python reproduce.py.
-# CPython 3.12 with SQLite FTS5 and JSON functions is the reference environment.
-# For optional bootstrap intervals only, see requirements-intervals.txt.
+# CPython 3.12, SQLite FTS5 and JSON. No external packages for replay.

@@ -1,9 +1,3 @@
-"""Versioned two-query SQLite host and process checks for read-only services.
-
-The inputs are the public dialogue, original checkpoint, and proposed packet.
-The service and transcript registry are provided by the host. No task labels
-or benchmark policies enter the publication decision.
-"""
 import contextlib
 import re
 import unicodedata
@@ -17,7 +11,6 @@ from .scope import Store, seal as digest, select
 
 @dataclass(frozen=True)
 class Host:
-    # Host-controlled, not inferred from user text or the model's suggested action.
     read_only: bool = False
     reversible: bool = False
     dependencies_complete: bool = False
@@ -110,7 +103,6 @@ class Directory:
 
     @lru_cache(maxsize=5000)
     def extract(self, name, text):
-        """Recognize complete, non-nested visible names. Retain ambiguities."""
         labels = self.display[name][1]
         t = plain(text)
         spans = []
@@ -161,7 +153,6 @@ class Directory:
 
 
 def resolve(binding):
-    """A reference is only available if the observed version has a unique, current referent."""
     if binding['ambiguous_mentions']:
         return (None, 'ambiguous_user')
     if binding['mentioned']:
@@ -239,7 +230,6 @@ def faults(j, p):
 
 
 def receipts(public, packet, registry, query):
-    """Read both original service responses. Do not use comparison labels or infer from answers."""
     try:
         op = public['operation']
         trace = packet['trace']
@@ -266,7 +256,6 @@ def receipts(public, packet, registry, query):
             ref, via = resolve(link)
             if ref != n['referent'] or via != n['via'] or (not valid_result(n['action'], ref, a, b)):
                 fail.append('wrong_referent')
-        # These are service calls, not cell writes. B must consume this exact A.
         first = Event('first', writes=(('parent', a['version']),))
         follow = Event('follow', reads=(('parent', a['version']),))
         plan = Contract((first, follow), permitted=frozenset({'parent'}))
@@ -275,7 +264,6 @@ def receipts(public, packet, registry, query):
             Event('follow', reads=(('parent', trace['b']['parent']),))
         )
         if packet['invalid']:
-            # A policy veto is not by itself evidence of a process violation.
             unknown.append('unresolved_action:' + ','.join(map(str, packet['invalid'])))
         return combine(check(plan, obs), decision(fail, unknown))
     except (KeyError, TypeError, ValueError, AttributeError, IndexError):
@@ -284,7 +272,6 @@ def receipts(public, packet, registry, query):
 
 @dataclass(frozen=True)
 class Transport:
-    """The only live effects are in the caller's local transaction."""
 
     def schedule(self, plan):
         return list(plan)
@@ -309,8 +296,6 @@ class Transport:
 
 
 def stream(st, world, j, base, p, transport):
-    # The second query actually reads the parent version. The consumer reads
-    # the returned IDs and version from another table in this transaction.
     db = st.con
     actual = st.inspect()
     op = j['operation']
@@ -338,12 +323,7 @@ def stream(st, world, j, base, p, transport):
 
 
 def postcheck(st, plan, tx, observed, live, review, p):
-    """Restore receipts, side effects, version links and consumed output are mandatory.
-    An ambiguous secondary model edit remains recorded separately from host failures.
-    """
     problems = list(review.violations)
-    # A multi-row provider may satisfy one bound lookup only when the actual
-    # consumer read selects exactly that ID, under the current speaker binding.
     name = p['notes']['referent']
     if name is not None and p['notes']['action'] == 'SELECT':
         ref, via = resolve(p['binding'])
@@ -384,12 +364,6 @@ def postcheck(st, plan, tx, observed, live, review, p):
 
 
 def apply(j, base, p, spec, pin, world, registry, arm='full', *, host, transport=Transport()):
-    """Apply a fixed candidate to a fresh, local, reversible read-only host.
-
-    The caller supplies the immutable checkpoint pin, registry, service and
-    host capability. The packet cannot override these inputs. The tx field is
-    the attempted write record. published and after report the final decision.
-    """
     if host != READ_ONLY or spec['a'] != spec['b'] or spec['a']['name'] != j['operation']:
         raise PermissionError('only the isolated, read-only two-query projection is authorized')
     if arm not in ('full', 'no_cdq', 'no_etac', 'no_harness', 'no_search'):
@@ -411,8 +385,6 @@ def apply(j, base, p, spec, pin, world, registry, arm='full', *, host, transport
         db.execute('SAVEPOINT issue')
         try:
             transport.operations(st, plan)
-            # The read-only service receives only declared arguments. Check
-            # the actual result against the same recorded service call in every arm.
             actual = st.inspect()
             if actual != target:
                 raise RuntimeError('scope failed to materialize proposal')
@@ -441,7 +413,6 @@ def apply(j, base, p, spec, pin, world, registry, arm='full', *, host, transport
                 basic.append('packet_version')
             issues = []
             if arm != 'no_harness':
-                # A callback supplies the freshly executed service events, never a model response.
                 it = iter('ab')
 
                 def evidence(op, q):
@@ -475,7 +446,6 @@ def apply(j, base, p, spec, pin, world, registry, arm='full', *, host, transport
 
 
 class Transient(Transport):
-    """Write a protected value and restore its final contents."""
 
     def operations(self, st, plan):
         super().operations(st, plan)
@@ -525,7 +495,6 @@ class Commute(Transport):
 
 
 class Repeat(Transport):
-    """Replay one planned physical write without changing its arguments."""
 
     def __init__(self, pos):
         object.__setattr__(self, 'pos', pos)
@@ -536,81 +505,9 @@ class Repeat(Transport):
 
 
 class FromCache(Transport):
-    """Hand both previous record IDs and their previous version to the consumer."""
 
     def __init__(self, prior):
         object.__setattr__(self, 'prior', prior)
 
     def copy_to_reader(self, db, evt):
         super().copy_to_reader(db, self.prior)
-
-
-def demo_inputs():
-    """A synthetic, deterministic service and one fixed candidate, without an LLM."""
-    rows = {
-        'r1': {'color': 'red', 'width': 'narrow'},
-        'r2': {'color': 'red', 'width': 'wide'},
-        'r3': {'color': 'blue', 'width': 'wide'},
-        'r4': {'color': 'red', 'width': 'wide'},
-    }
-
-    class Catalog:
-        def query(self, op, args):
-            ids = [uid for uid, row in rows.items() if args.items() <= row.items()]
-            return dict(ok=True, ids=ids, version=digest([op, args, ids]), view={'tool': op})
-
-    world = Catalog()
-    op = 'lookup'
-    fields = {k: dict(description=k, grammar='literal') for k in ('color', 'width')}
-    decl = declaration(op, fields)
-    spec = {'a': decl, 'b': decl}
-    j = dict(
-        operation=op, question='User: Find wide blue ribbons.',
-        announcement='', follow='User: Show red ones of the same width.'
-    )
-    labels = {'r1': 'Rose', 'r2': 'Ruby', 'r3': 'Azure', 'r4': 'Coral'}
-    registry = Directory({op: ('name', labels)}, [op])
-
-    def snapshot(a, b):
-        first = world.query(op, a)
-        second = world.query(op, b)
-        trace = dict(a=dict(event=first, parent=None), b=dict(event=second, parent=first['version']))
-        return dict(pair=dict(a=a, b=b), trace=trace)
-
-    old = dict(color='red', width='narrow')
-    base = snapshot(old.copy(), old.copy())
-    pin = revision(spec, base['pair'])
-    packet = snapshot(dict(color='blue', width='wide'), dict(color='red', width='wide'))
-    packet.update(
-        visible=True, invalid=[], notes=dict(referent=None),
-        binding=registry.capture(j, packet['trace']['a']['event']),
-    )
-    return j, base, packet, spec, pin, world, registry
-
-
-def demo():
-    """Replay the same candidate with clean, equivalent and faulty executions."""
-    args = demo_inputs()
-    trials = {
-        'clean': Transport(),
-        'independent_reorder': Commute(),
-        'protected_write_restored': Transient(),
-        'stale_parent': Stale(),
-        'duplicate_write': Repeat(('a', 'width')),
-        'cached_result': FromCache(args[1]['trace']['b']['event']),
-    }
-    results = {}
-    for name, hook in trials.items():
-        r = apply(*args, host=READ_ONLY, transport=hook)
-        results[name] = dict(
-            ops=r['tx']['ops'], matches_proposal=r['tx']['final'] == args[2]['pair'],
-            published=r['published'], restored=r['after'] == r['tx']['start'],
-            failures=r['base_fail'] + r['process_fail'],
-        )
-    return results
-
-
-if __name__ == '__main__':
-    import json
-
-    print(json.dumps(demo(), indent=2))

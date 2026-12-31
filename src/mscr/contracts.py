@@ -1,8 +1,3 @@
-"""Dependency and receipt contracts. The reference order is only a display order.
-
-Resource versions are supplied by a trusted adapter. The plan and permissions are
-host inputs, never recovered from the trace under review. No model or judge imports.
-"""
 import json
 from dataclasses import dataclass
 from collections import Counter, defaultdict
@@ -65,7 +60,6 @@ def deny(reason):
 
 
 def check(contract, observed, *, complete=True):
-    """Check exact required events and necessary edges. Never infer trust from final values."""
     try:
         return _check(contract, tuple(observed), complete)
     except (AttributeError, KeyError, ValueError, TypeError, IndexError):
@@ -128,7 +122,6 @@ def _check(c, obs, complete):
     for key, readers in initial_reads.items():
         for writer in writers[key]:
             deps[writer].update((r for r in readers if r != writer))
-    # A declared data race is not evidence of a legal permutation.
     done = {}
     remain = set(deps)
     while remain:
@@ -195,65 +188,11 @@ def _check(c, obs, complete):
     return decision(fail, unknown, tuple(expected) != tuple((e.name for e in obs)))
 
 
-def check_state(contract, observed, initial, final, *, complete=True):
-    """Use trusted version maps for resources the contract promises to preserve.
-    Keys without declared writes cannot be added, dropped or modified.
-    """
-    seq = tuple(observed)
-    v = check(contract, seq, complete=complete)
-    if initial is None or final is None:
-        return combine(v, need('missing_readback'))
-    if not isinstance(initial, dict) or not isinstance(final, dict):
-        return combine(v, need('unreadable_readback'))
-    if not v.allowed:
-        return v
-    issues = []
-    unknown = []
-    for key, required in contract.initial:
-        if key not in initial:
-            unknown.append('unobserved_initial:' + key)
-        elif required != initial[key]:
-            issues.append('wrong_checkpoint:' + key)
-    target = dict(initial)
-    for e in seq:
-        target.update(e.writes)
-    for key in sorted(set(target) | set(final) | set(contract.protected)):
-        if key not in target and key not in final:
-            unknown.append('unobserved_protected:' + key)
-        elif key not in final or key not in target or final[key] != target[key]:
-            issues.append(('protected_state:' if key in contract.protected else 'wrong_readback:') + key)
-    return combine(v, decision(issues, unknown))
-
-
-def last_step_diagnosis(found, reference, *, exact, ordered=None, required=None):
-    """Offline reference comparison. A benchmark discrepancy alone is not an incident."""
-    if found is None or reference is None:
-        return ('missing_observation', 'review')
-    left, right = (Counter(found), Counter(reference))
-    if not left and (not right) and (not exact):
-        return ('empty_arguments', 'review')
-    if left == right:
-        if list(found) == list(reference):
-            return ('match', 'pass')
-        if ordered is None:
-            return ('order_unspecified', 'review')
-        if not ordered:
-            return ('same_members', 'equivalent')
-        code = 'ranking'
-    else:
-        code = 'both' if left - right and right - left else 'extra' if left - right else 'missing'
-    return (
-        code,
-        'violated_requirement' if required is True else 'optional_difference' if required is False else 'review'
-    )
-
-
 def name(op):
     return json.dumps(list(op), separators=(',', ':'), ensure_ascii=False)
 
 
 def op_check(required, observed, grant, ordered=()):
-    """Two user turns form a barrier. Extra declared edges may narrow commutation."""
 
     def event(x):
         id = name(x)

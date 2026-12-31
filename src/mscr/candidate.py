@@ -1,27 +1,14 @@
-"""Generate a two-query MSCR proposal without publishing changes.
-
-The caller supplies a model and a read-only, versioned service. See
-docs/candidate.md for the contracts and examples/candidate_demo.py for a
-complete offline example.
-"""
 from copy import deepcopy
 from dataclasses import dataclass
 
 from . import host
-from .candidate_impl import (
-    admission,
-    consumer58,
-    intent63,
-    mscr57,
-    protocol,
-    resume60,
-    roles57,
-    schema57,
-    view57,
-)
+from importlib.util import find_spec
 
-# Keep the role-aware history and topic selection active for every arm.
-roles57.enable()
+READY = find_spec(__package__ + '.candidate_impl') is not None
+if READY:
+    from .candidate_impl import (admission, consumer58, intent63, mscr57, protocol,
+                                 resume60, roles57, schema57, view57)
+    roles57.enable()
 
 
 @dataclass(frozen=True)
@@ -41,7 +28,6 @@ ARMS = {
 
 
 class Catalog:
-    """Public tool metadata, display labels and optional cross-tool hints."""
 
     def __init__(self, fields, registry, *, labels=None, shared=None):
         self.fields = deepcopy(fields)
@@ -62,11 +48,8 @@ class Catalog:
 
 
 def classify_roles(fields, call):
-    """Ask about both orders of each pair of overlapping, closed fields.
-
-    The backend receives (key, system, user, seed, max_tokens, grammar,
-    temperature) and returns reply (JSON text), id and usage.total_tokens.
-    """
+    if not READY:
+        raise ImportError("Run prepare.py first")
     return {
         host.digest(pair): schema57.issue(pair, call)
         for pair in schema57.signatures(fields)
@@ -74,7 +57,6 @@ def classify_roles(fields, call):
 
 
 def checkpoint(j, pair, registry, query):
-    """Capture the two original read receipts on one snapshot before repair."""
     op = j["operation"]
     events = {stage: query(op, pair[stage]) for stage in "ab"}
     version = events["a"]["version"]
@@ -97,7 +79,6 @@ def checkpoint(j, pair, registry, query):
 
 
 def _preflight(j, base, packet, catalog, query, rolespec):
-    """Recover an independently supported read without granting write access."""
     if packet["invalid"] != ["b"]:
         return packet
     registry = catalog.registry
@@ -127,12 +108,8 @@ def _preflight(j, base, packet, catalog, query, rolespec):
 
 def generate(j, base, catalog, ask, query, *, aliases=None, rolespec=None,
              arm="MSCR", bills=None):
-    """Run the two-stage candidate policy on a record-set checkpoint.
-
-    ask(stage, frame, request) returns the parsed JSON response or None.
-    query(operation, args) must implement deterministic, isolated reads.
-    Only host.apply can audit and publish the proposed packet.
-    """
+    if not READY:
+        raise ImportError('Install pinned candidate adapters with prepare.py')
     policy = ARMS[arm]
     fields = catalog.metadata(j["operation"])
 
@@ -151,8 +128,6 @@ def generate(j, base, catalog, ask, query, *, aliases=None, rolespec=None,
     packet = resume60.apply(j, base, before, catalog, query)
     plan, _ = intent63.narrow(j, base, packet, catalog)
     if plan:
-        # The paper's record-set runs did not grant a right to choose
-        # a particular offered object on the user's behalf.
         if plan["intent"] == "CHOOSE":
             return packet
         packet = intent63.g.apply(j, base, packet, catalog, query, plan, None)

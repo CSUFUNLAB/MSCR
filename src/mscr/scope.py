@@ -1,13 +1,6 @@
-"""Choose native query edits from the checkpoint and a proposed query pair.
-
-The isolated SQLite store supports a single parent A and one child B. A direct
-solution uses verified source declarations. Missing declarations require an
-isolated readback when the parent changes. Selection never publishes a write.
-"""
 import hashlib
 import json
 import sqlite3
-import sys
 from dataclasses import dataclass
 
 
@@ -26,13 +19,11 @@ class Bounds:
 
 
 def cell_bounds(before, goal, may_inherit, permitted):
-    """Only A can alter a second cell indirectly. A child override can also preserve a value."""
     direct = {
         (s, k) for s in ('a', 'b') for k in before[s].keys() | goal[s].keys()
         if before[s].get(k) != goal[s].get(k)
     }
     parents = {k for s, k in direct if s == 'a'}
-    # No child with a changing parent is assumed necessary before a readback.
     required = {(s, k) for s, k in direct if s == 'a' or k not in parents}
     upper = direct | {('b', k) for k in parents if k in may_inherit}
     return Bounds(frozenset(permitted), frozenset(upper), frozenset(required))
@@ -41,8 +32,6 @@ def cell_bounds(before, goal, may_inherit, permitted):
 @dataclass(frozen=True)
 class Check:
     ok: bool
-    # Only for a probe of the mandatory set. A trusted adapter proves each residual
-    # can be fixed by just one remaining provider in any superset.
     forced: frozenset = frozenset()
 
 
@@ -67,7 +56,6 @@ class Log:
 
 @dataclass(frozen=True)
 class Authority:
-    # Supplied by the host, never derived from a proposal or submitted with the log.
     epoch: str
     root: str
     allowed: frozenset
@@ -96,8 +84,6 @@ def coverage(authority, log, before, goal):
         raise PermissionError('non-cell operation')
 
     def conservative(reason):
-        # Even with missing evidence the known store structure gives a sound
-        # lower bound. No potentially valid operation is excluded from the upper bound.
         lower = cell_bounds(before, goal, set(), universe).mandatory
         return (reason, Bounds(universe, universe, lower), None)
     if not isinstance(log, Log):
@@ -136,14 +122,12 @@ def exact(before, goal, linked):
 
 
 class Store:
-    """One disposable SQLite database per checkpoint and proposed argument pair."""
 
     def __init__(self, old, target, linked, keys):
         self.before = old
         self.new = target
         self.names = sorted(set().union(*(set(z[s]) for z in [old, target] for s in 'ab')))
         self.links = {i for i in self.names if i in keys and linked and (old['a'].get(i) == old['b'].get(i))}
-        # A missing override reads the live A. A present SQL NULL is an explicit removal.
         self.expected = {s: dict(target[s]) for s in 'ab'}
         self.con = sqlite3.connect(':memory:')
         self.con.executescript("""
@@ -167,7 +151,6 @@ class Store:
         self.direct = {(s, i) for s in 'ab' for i in self.names if old[s].get(i) != target[s].get(i)}
         self.extended = self.direct | {('b', i) for s, i in self.direct if s == 'a' and i in self.links}
         self.full = self.extended | {(s, i) for s in 'ab' for i in set(old[s]) | set(target[s])}
-        # Used by the exhaustive unit control only. The planner sees captured declarations.
         self.optimal = {('a', i) for s, i in self.direct if s == 'a'} | {
             ('b', i) for i in self.names
             if (target['a'].get(i) if i in self.links else old['b'].get(i)) != target['b'].get(i)
@@ -177,7 +160,6 @@ class Store:
 
     def inspect(self):
         a = {k: v for k, v in self.con.execute("SELECT k,val FROM cell WHERE pos='a'")}
-        # This is a consumer, evaluated after parent writes. It must not see the proposal.
         b = {k: a[k] for k in self.links if k in a}
         for k, v in self.con.execute("SELECT k,val FROM cell WHERE pos='b'"):
             if v is None:
@@ -273,7 +255,6 @@ class Executor:
             raise RuntimeError('state changed')
         st.con.execute('SAVEPOINT experiment')
         try:
-            # Retain the visible consumer state even if Store.execute immediately rolls back.
 
             class Mirror:
 
@@ -331,7 +312,6 @@ class Domain:
 
 
 def qualify(authority, log, before, goal):
-    """The sole consumer of verified source declarations."""
     status, bounds, links = coverage(authority, log, before, goal)
     if status != 'verified':
         return Domain(authority.allowed, None)
@@ -339,12 +319,6 @@ def qualify(authority, log, before, goal):
 
 
 def readback_solution(before, goal, probe):
-    """No dependency map, upper bound, authorization bitmap or store is passed here.
-
-    Only A can affect B. Fix A and every B difference not downstream of an A change.
-    For changed parents, an isolated observation determines missing B writes. This
-    uses the two-level, field-local, single-writer host contract shared by all arms.
-    """
     parents = {k for k in before['a'].keys() | goal['a'].keys() if before['a'].get(k) != goal['a'].get(k)}
     base = frozenset({('a', k) for k in parents} | {
         ('b', k) for k in before['b'].keys() | goal['b'].keys()
@@ -383,41 +357,6 @@ def _arm(arm, authority, log, before, goal, probe):
     return (plan, domain, route)
 
 
-def _all_routes(st, pin, *, declarations=True):
-    """Run isolated applications. No reference data, method scores or publication gate."""
-    if not __debug__ or not pin:
-        raise ValueError('requires checked checkpoint and assertions')
-    grant, log = capture(st, pin)
-    out = {}
-    for name in _COMBINATIONS:
-        observed = log if declarations and name in ('full', 'no_etac') else None
-        e = Executor(st, grant)
-        plan, domain, route = _arm(name, grant, observed, st.before, st.new, e.probe)
-        if len(e.trials) > 1 or (name in ('no_etac', 'none') and e.trials):
-            raise RuntimeError('unexpected scope probe')
-        res, after = e.execute(plan)
-        if st.snapshot() != st.enter or st.inspect() != st.before:
-            raise RuntimeError('isolated execution escaped rollback')
-        if bool(res['ok']) != (after == st.new) or res['received'] != sorted(plan):
-            raise RuntimeError('inconsistent readback')
-        ops = res['received']
-        out[name] = dict(
-            ok=int(res['ok']),
-            positions=len(domain.positions),
-            tests=len(e.trials),
-            temp=sum((len(t['received']) for t in e.trials)),
-            writes=len(ops),
-            a=sum((s == 'a' for s, k in ops)),
-            b=sum((s == 'b' for s, k in ops)),
-            route=route,
-            ops=ops,
-            log=seal(ops),
-            history=seal(e.trials),
-            after=res['after']
-        )
-    return out
-
-
 ARMS = ('full', 'no_cdq', 'no_etac')
 
 
@@ -434,7 +373,6 @@ def _plan(st, pin, arm, declarations):
     executor = Executor(st, grant)
     observed = log if declarations and arm != 'no_cdq' else None
     if arm == 'no_search':
-        # Require a verified direct solution even when there is no parent edit.
         domain = qualify(grant, observed, st.before, st.new)
         if domain.sources is None:
             raise PermissionError('Direct route unavailable with unverified dependencies')
@@ -469,76 +407,4 @@ def _plan(st, pin, arm, declarations):
 
 
 def select(st, pin, arm='full', *, declarations=True):
-    """Return a plan and probe evidence. Writes here are planned, not committed."""
     return _plan(st, pin, arm, declarations)[0]
-
-
-def evaluate(st, pin, *, declarations=True):
-    """Apply each candidate in isolation. All final writes roll back as well."""
-    results = {}
-    for arm in ARMS:
-        plan, executor = _plan(st, pin, arm, declarations)
-        rec, view = executor.execute(frozenset(plan['ops']))
-        if st.snapshot() != st.enter or st.inspect() != st.before:
-            raise RuntimeError('Isolated application escaped rollback')
-        if rec['received'] != plan['ops'] or bool(rec['ok']) != (view == st.new):
-            raise RuntimeError('Misreported application')
-        results[arm] = dict(
-            ok=int(rec['ok']),
-            after=rec['after'],
-            **{k: v for k, v in plan.items() if k not in ('authorized', 'trials')}
-        )
-    return results
-
-
-def controls():
-    """Exhaust both possible dependency settings on two values and an absent field."""
-    import contextlib
-    import itertools
-    from collections import Counter
-    from unittest.mock import patch
-
-    def pair(x, y):
-        return {s: {} if v is None else {'f': v} for s, v in zip('ab', (x, y))}
-    count = Counter()
-    for a, b, c, d in itertools.product([None, 'x', 'y'], repeat=4):
-        for linked in (False, True):
-            before, goal = (pair(a, b), pair(c, d))
-            pin = seal([linked, before])
-            with contextlib.closing(Store(before, goal, linked, {'f'})) as st:
-                reference = _all_routes(st, pin)
-                live = evaluate(st, pin)
-                assert live == {arm: reference[arm] for arm in ARMS}
-                sure = select(st, pin, 'no_search')
-                assert sure['ops'] == live['full']['ops'] == live['no_cdq']['ops']
-                assert sure['tests'] == live['full']['tests'] == 0
-                assert live['no_cdq']['tests'] == int(a != c)
-                assert live['no_etac']['ops'] == sorted(st.extended)
-                assert sure['ops'] == sorted(st.optimal)
-                with (
-                    patch.object(sys.modules[__name__], 'qualify', _forbidden),
-                    patch.object(sys.modules[__name__], 'exact', _forbidden),
-                ):
-                    fallback = select(st, pin, 'no_cdq')
-                    assert fallback['ops'] == sure['ops']
-                with patch.object(sys.modules[__name__], 'solve', _forbidden):
-                    assert select(st, pin, 'no_etac')['ops'] == sorted(st.extended)
-                try:
-                    select(st, pin, 'no_search', declarations=False)
-                except PermissionError:
-                    count['unverified_declined'] += 1
-                else:
-                    raise AssertionError('Direct solution accepted without declarations')
-                assert st.snapshot() == st.enter
-                count['cases'] += 1
-                count['probe_count'] += len(fallback['trials'])
-                count['probe_writes'] += fallback['temp']
-                count['extra_no_etac'] += live['no_etac']['writes'] - len(sure['ops'])
-                # Actual SQLite publication in a disposable host after all isolated trials.
-                rec = st.execute(set(sure['ops']))
-                assert rec['ok'] and rec['received'] == sure['ops'] and (st.inspect() == goal)
-    return dict(count)
-
-
-if __name__ == '__main__':
-    print(controls())

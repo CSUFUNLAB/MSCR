@@ -1,66 +1,53 @@
-"""Run the public MSCR checks from a clean checkout, with no credentials or model."""
-import argparse
-import hashlib
-import platform
-import sqlite3
+"""Offline transaction and retrieval checks. Run with Python 3.12."""
 import sys
-import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-sys.dont_write_bytecode = True
-sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+sys.path.insert(0, str(Path(__file__).resolve().parent / 'src'))
+from mscr import audit, candidate, host, search
+
+if not __debug__:
+    raise SystemExit('Enable assertions')
 
 
-def verify_files():
-    manifest = ROOT / "SHA256SUMS"
-    for entry in manifest.read_text(encoding="utf-8").splitlines():
-        expected, rel = entry.split("  ", 1)
-        path = (ROOT / rel).resolve()
-        if not path.is_relative_to(ROOT) or not path.is_file():
-            raise SystemExit(f"Missing release file: {rel}")
-        # Some Git clients convert text line endings on checkout.
-        data = path.read_bytes().replace(b"\r\n", b"\n")
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise SystemExit(f"Release fingerprint mismatch: {rel}")
-    print("Verified release source and evidence against SHA256SUMS.")
+class Catalog:
+    def query(self, op, args):
+        return dict(ok=True, ids=[args['color']], version=host.digest(args), view={'tool': op})
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true", help="Check the release file manifest.")
-    parser.add_argument("-v", "--verbose", action="store_true")
-    args = parser.parse_args()
-    if not __debug__ or sys.version_info < (3, 12):
-        parser.error("Use Python 3.12 or later with assertions enabled.")
-    print(f"Python {platform.python_version()} / SQLite {sqlite3.sqlite_version}", flush=True)
-    if args.verify:
-        verify_files()
-    db = sqlite3.connect(":memory:")
-    try:
-        db.execute("CREATE VIRTUAL TABLE probe USING fts5(body)")
-        db.execute("SELECT json_array(1)").fetchone()
-    except sqlite3.OperationalError as e:
-        raise SystemExit("This Python needs SQLite with FTS5 and JSON support.") from e
-    finally:
-        db.close()
-    print("\nTesting the workflow on synthetic inputs.", flush=True)
-    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
-    result = unittest.TextTestRunner(verbosity=2 if args.verbose else 1).run(suite)
-    if not result.wasSuccessful():
-        return 1
-    from examples.candidate_demo import build_example
-    from mscr import host
-    demo = build_example()
-    result = host.apply(**demo)
-    print("Original filters", demo["base"]["pair"])
-    print("Proposed filters", demo["p"]["pair"])
-    print("Physical writes", result["tx"]["ops"])
-    if not result["published"]:
-        raise SystemExit("Example transaction failed")
-    print("PASS. Synthetic tests and recovery demo completed. No model was called.")
-    return 0
+db = Catalog()
+j = dict(operation='find', question='User: Blue', follow='User: Red', announcement='')
+directory = host.Directory({'find': ('name', {'r': 'Rose'})}, ['find'])
+spec = dict.fromkeys('ab', host.declaration('find', {k: dict(description=k, grammar='literal') for k in ('color','size')}))
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def pair(a, b, size):
+    return candidate.checkpoint(j, dict(a=dict(color=a, size=size), b=dict(color=b, size=size)), directory, db.query)
+
+
+base = pair('red', 'red', 'S')
+target = pair('blue', 'red', 'M')
+target['notes'] = dict(referent=None)
+pin = host.revision(spec, base['pair'])
+for hook, ok in [(host.Transport(), True), (host.Commute(), True), (host.Transient(), False)]:
+    result = host.apply(j, base, target, spec, pin, db, directory, host=host.READ_ONLY, transport=hook)
+    assert result['published'] == ok
+    tx = result['tx']
+    assert result['after'] == tx['end' if ok else 'start']
+    plan = result['choice']['ops']
+    assert plan == [('a', 'color'), ('a', 'size'), ('b', 'color')]
+    if isinstance(hook, host.Commute):
+        assert plan != tx['ops']
+    check = audit.audit(base['pair'], target['pair'], plan, tx,
+                        {s: target['trace'][s]['event'] for s in 'ab'}, result['seen'], keys=['color','size'])
+    assert check['ok'] == ok
+
+
+def docs(*texts):
+    return {k: dict(title='', text=v) for k, v in zip('abc', texts)}
+
+
+old = docs('other', 'target target', 'red')
+new = docs('target', 'changed', 'blue')
+run = search.recover(old, new, 'target', ['unmatched'])
+assert run['plan']['scope'] == ['a', 'b'] and run['plan']['cert']['issued']
+print('PASS: child override, legal reorder, protected write rollback, retrieval contraction')

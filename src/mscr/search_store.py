@@ -1,5 +1,3 @@
-"""Versioned SQLite FTS5 adapter for mscr.search, built from caller-supplied data."""
-
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +33,6 @@ def target_versions(task, scope):
 
 
 def initialize(db: sqlite3.Connection, task: dict) -> None:
-    """Seed a fresh local database and attach triggers only after initialization."""
     db.executescript("""
         CREATE TABLE immutable(h TEXT PRIMARY KEY, body TEXT NOT NULL);
         CREATE TABLE binding(idx INTEGER PRIMARY KEY, k TEXT UNIQUE, ver TEXT NOT NULL);
@@ -94,7 +91,6 @@ def receipt(db, task, scope, order):
 
 
 def find(db, query, count, skip=()):
-    """Match the archived reader's tokenization, ranking and presentation order."""
     tokens = list(dict.fromkeys(
         token for token in re.findall("[a-z0-9]+", query.lower())
         if token not in _STOP and (len(token) > 1 or token.isdigit())
