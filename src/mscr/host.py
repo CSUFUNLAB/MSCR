@@ -8,506 +8,408 @@ from functools import lru_cache
 from .contracts import Contract, Event, check, combine, decision, need, op_check
 from .scope import Store, seal as digest, select
 
-
 @dataclass(frozen=True)
 class Host:
-    read_only: bool = False
-    reversible: bool = False
-    dependencies_complete: bool = False
-    external_effect: bool = True
-
+  read_only: bool = False
+  reversible: bool = False
+  dependencies_complete: bool = False
+  external_effect: bool = True
 
 READ_ONLY = Host(True, True, True, False)
 
-
 def revision(spec, prior):
-    return digest([spec['a'], spec['b'], prior])
-
+  return digest([spec['a'], spec['b'], prior])
 
 def workspace(spec, prior, proposal):
 
-    def identity(fn):
-        return (fn['name'], fn.get('version'), fn['parameters'].get('version'))
-    a, b = (spec['a'], spec['b'])
-    x, y = (f['parameters']['properties'] for f in (a, b))
-    keys = {
-        k for k in x.keys() & y.keys()
-        if x[k].get('type') == y[k].get('type')
-        and x[k].get('version') == y[k].get('version')
-    }
-    return Store(prior, proposal, identity(a) == identity(b), keys)
-
+  def identity(fn):
+    return (fn['name'], fn.get('version'), fn['parameters'].get('version'))
+  a, b = (spec['a'], spec['b'])
+  x, y = (f['parameters']['properties'] for f in (a, b))
+  keys = {
+    k for k in x.keys() & y.keys()
+    if x[k].get('type') == y[k].get('type')
+    and x[k].get('version') == y[k].get('version')
+  }
+  return Store(prior, proposal, identity(a) == identity(b), keys)
 
 @lru_cache(maxsize=80000)
 def plain(t):
-    return ' '.join(unicodedata.normalize('NFKC', t).casefold().split())
-
+  return ' '.join(unicodedata.normalize('NFKC', t).casefold().split())
 
 def mentions(v, s):
-    x = plain(v)
-    if not x:
-        return False
-    if re.search('[\u3040-\u30ff\u3400-\u9fff]', x):
-        return x in plain(s)
-    return bool(re.search('(?<!\\w)' + re.escape(x) + '(?!\\w)', plain(s)))
-
+  x = plain(v)
+  if not x:
+    return False
+  if re.search('[\u3040-\u30ff\u3400-\u9fff]', x):
+    return x in plain(s)
+  return bool(re.search('(?<!\\w)' + re.escape(x) + '(?!\\w)', plain(s)))
 
 def declaration(name, contract):
-    described = {}
-    for k in sorted(contract):
-        p = contract[k]
-        desc = p['description']
-        if p['grammar'] == 'predicate':
-            if p['kind'] == 'numeric':
-                desc += ' (number, use digits)'
-        described[k] = dict(type='string', description=desc)
-    if any((v['grammar'] == 'predicate' for v in contract.values())):
-        about = (
-            'Search. Equality: use a plain value. For a minimum use at_least(value), '
-            'for exclusions not(value), for alternatives one_of(v1 , v2).'
-        )
-    else:
-        about = '按用户当前有效的条件查询。只填查询条件，返回的属性和未被接受的建议不作为筛选条件。'
-    return dict(
-        name=name,
-        description=about,
-        parameters=dict(type='object', properties=described, required=[])
+  described = {}
+  for k in sorted(contract):
+    p = contract[k]
+    desc = p['description']
+    if p['grammar'] == 'predicate' and p['kind'] == 'numeric':
+      desc += ' (number, use digits)'
+    described[k] = dict(type='string', description=desc)
+  if any((v['grammar'] == 'predicate' for v in contract.values())):
+    about = (
+      'Search. Equality: use a plain value. For a minimum use at_least(value), '
+      'for exclusions not(value), for alternatives one_of(v1 , v2).'
     )
-
+  else:
+    about = '按用户当前有效的条件查询。只填查询条件，返回的属性和未被接受的建议不作为筛选条件。'
+  return dict(name=name, description=about,
+        parameters=dict(type='object', properties=described, required=[]))
 
 def surface(public, visible=True):
-    if set(public) != {'question', 'operation', 'announcement', 'follow'}:
-        raise ValueError('Unexpected input fields')
-    return {k: public[k] for k in ('operation', 'question')} | dict(
-        follow=('Assistant: ' + public['announcement'] + '\n'
-                if visible and public['announcement'] else '') + public['follow']
-    )
-
+  if set(public) != {'question', 'operation', 'announcement', 'follow'}:
+    raise ValueError('Unexpected input fields')
+  return {k: public[k] for k in ('operation', 'question')} | dict(
+    follow=('Assistant: ' + public['announcement'] + '\n'
+        if visible and public['announcement'] else '') + public['follow']
+  )
 
 def header(j, visible=True):
-    surface(j, visible)
-    return digest(['dialogue-38', j['operation'], j['question'], j['announcement'] if visible else None])
-
+  surface(j, visible)
+  return digest(['dialogue-38', j['operation'], j['question'], j['announcement'] if visible else None])
 
 class Directory:
+  def __init__(self, columns, operations):
+    self.display = {n: columns.get(n) for n in operations}
+    self.index = {}
+    for operation, (_, records) in self.display.items():
+      groups = defaultdict(list)
+      for uid, label in records.items():
+        if plain(label):
+          groups[plain(label)].append(uid)
+      self.index[operation] = dict(groups)
 
-    def __init__(self, columns, operations):
-        self.display = {n: columns.get(n) for n in operations}
-        self.index = {}
-        for operation, (_, records) in self.display.items():
-            groups = defaultdict(list)
-            for uid, label in records.items():
-                if plain(label):
-                    groups[plain(label)].append(uid)
-            self.index[operation] = dict(groups)
+  @lru_cache(maxsize=5000)
+  def extract(self, name, text):
+    t = plain(text)
+    spans = []
+    for word, ids in self.index[name].items():
+      if len(word) < 2 or word not in t or (not mentions(word, t)):
+        continue
+      for m in re.finditer(re.escape(word), t):
+        spans.append((m.start(), m.end(), word, ids))
+    unique = []
+    ambiguous = []
+    for start, end, word, ids in sorted(spans):
+      if any((a <= start and b >= end and ((a, b) != (start, end)) for a, b, *rest in spans)):
+        continue
+      if len(ids) > 1:
+        if word not in ambiguous:
+          ambiguous.append(word)
+      elif ids[0] not in unique:
+        unique.append(ids[0])
+    return (tuple(unique), tuple(ambiguous))
 
-    @lru_cache(maxsize=5000)
-    def extract(self, name, text):
-        labels = self.display[name][1]
-        t = plain(text)
-        spans = []
-        for word, ids in self.index[name].items():
-            if len(word) < 2 or word not in t or (not mentions(word, t)):
-                continue
-            for m in re.finditer(re.escape(word), t):
-                spans.append((m.start(), m.end(), word, ids))
-        unique = []
-        ambiguous = []
-        for start, end, word, ids in sorted(spans):
-            if any((a <= start and b >= end and ((a, b) != (start, end)) for a, b, *rest in spans)):
-                continue
-            if len(ids) > 1:
-                if word not in ambiguous:
-                    ambiguous.append(word)
-            elif ids[0] not in unique:
-                unique.append(ids[0])
-        return (tuple(unique), tuple(ambiguous))
+  def capture(self, j, event, visible=True):
+    op = j['operation']
+    field, labels = self.display[op]
+    if event['view']['tool'] != op:
+      raise ValueError('Tool does not match history')
+    text = j['announcement'] if visible else ''
+    offered, ambiguous = self.extract(op, text)
+    spoken, more = self.extract(op, j['follow'])
 
-    def capture(self, j, event, visible=True):
-        op = j['operation']
-        field, labels = self.display[op]
-        if event['view']['tool'] != op:
-            raise ValueError('Tool does not match history')
-        text = j['announcement'] if visible else ''
-        offered, ambiguous = self.extract(op, text)
-        spoken, more = self.extract(op, j['follow'])
+    def resolve(keys):
+      return [dict(id=k, label=labels[k], present=k in event['ids']) for k in keys]
+    record = dict(operation=op, field=field, message=text, turn=header(j, visible),
+      receipt=event['version'], user=digest(j['follow']), offered=resolve(offered),
+      mentioned=resolve(spoken), ambiguous_offers=list(ambiguous), ambiguous_mentions=list(more))
+    return dict(**record, binding=digest(record))
 
-        def resolve(keys):
-            return [dict(id=k, label=labels[k], present=k in event['ids']) for k in keys]
-        record = dict(
-            operation=op,
-            field=field,
-            message=text,
-            turn=header(j, visible),
-            receipt=event['version'],
-            user=digest(j['follow']),
-            offered=resolve(offered),
-            mentioned=resolve(spoken),
-            ambiguous_offers=list(ambiguous),
-            ambiguous_mentions=list(more)
-        )
-        return dict(**record, binding=digest(record))
-
-    def check(self, j, event, saved, visible=True):
-        return saved == self.capture(j, event, visible)
-
+  def check(self, j, event, saved, visible=True):
+    return saved == self.capture(j, event, visible)
 
 def resolve(binding):
-    if binding['ambiguous_mentions']:
-        return (None, 'ambiguous_user')
-    if binding['mentioned']:
-        rows = binding['mentioned']
-        via = 'explicit'
-    elif binding['ambiguous_offers']:
-        return (None, 'ambiguous_message')
-    else:
-        rows = binding['offered']
-        via = 'single_offer'
-    if not rows:
-        return (None, 'missing')
-    if len(rows) != 1:
-        return (None, 'multiple')
-    if not rows[0]['present']:
-        return (None, 'stale')
-    return (rows[0], via)
-
+  if binding['ambiguous_mentions']:
+    return (None, 'ambiguous_user')
+  if binding['mentioned']:
+    rows = binding['mentioned']
+    via = 'explicit'
+  elif binding['ambiguous_offers']:
+    return (None, 'ambiguous_message')
+  else:
+    rows = binding['offered']
+    via = 'single_offer'
+  if not rows:
+    return (None, 'missing')
+  if len(rows) != 1:
+    return (None, 'multiple')
+  if not rows[0]['present']:
+    return (None, 'stale')
+  return (rows[0], via)
 
 def valid_result(action, item, prior, outcome):
-    if not outcome['ok']:
-        return False
-    ids = set(outcome['ids'])
-    if item is None:
-        return True
-    uid = item['id']
-    if uid not in prior['ids']:
-        return False
-    if action == 'SELECT':
-        return ids == {uid}
-    if action == 'EXCLUDE':
-        return ids == set(prior['ids']) - {uid}
+  if not outcome['ok']:
     return False
-
+  ids = set(outcome['ids'])
+  if item is None:
+    return True
+  uid = item['id']
+  if uid not in prior['ids']:
+    return False
+  if action == 'SELECT':
+    return ids == {uid}
+  if action == 'EXCLUDE':
+    return ids == set(prior['ids']) - {uid}
+  return False
 
 def words(v):
-    return re.findall('[^\\W_]+', unicodedata.normalize('NFKC', v or '').casefold())
-
+  return re.findall('[^\\W_]+', unicodedata.normalize('NFKC', v or '').casefold())
 
 def text(v):
-    return ' '.join(words(v))
+  return ' '.join(words(v))
 
-
-EMPTY = {
-    '',
-    'null',
-    'unknown',
-    'undefined',
-    'not specified',
-    'unspecified',
-    'n a',
-    'not provided',
-    'none',
-    'string'
-}
-
+EMPTY = {'', 'null', 'unknown', 'undefined', 'not specified', 'unspecified',
+    'n a', 'not provided', 'none', 'string'}
 
 def valid(v, p):
-    if v is None:
-        return True
-    return isinstance(v, str) and text(v) not in EMPTY and (not p.get('enum') or v in p['enum'])
-
+  if v is None:
+    return True
+  return isinstance(v, str) and text(v) not in EMPTY and (not p.get('enum') or v in p['enum'])
 
 def faults(j, p):
-    f = []
-    for s in 'ab':
-        cfg = j[s]['parameters']
-        for k in cfg['required']:
-            if not p[s].get(k):
-                f.append('missing.' + s + '.' + k)
-        for k, v in p[s].items():
-            if k not in cfg['properties'] or not valid(v, cfg['properties'][k]):
-                f.append('invalid.' + s + '.' + k)
-    return f
-
+  f = []
+  for s in 'ab':
+    cfg = j[s]['parameters']
+    for k in cfg['required']:
+      if not p[s].get(k):
+        f.append('missing.' + s + '.' + k)
+    for k, v in p[s].items():
+      if k not in cfg['properties'] or not valid(v, cfg['properties'][k]):
+        f.append('invalid.' + s + '.' + k)
+  return f
 
 def receipts(public, packet, registry, query):
-    try:
-        op = public['operation']
-        trace = packet['trace']
-        n = packet['notes']
-        link = packet['binding']
-        fail = []
-        unknown = []
-        if not packet['visible']:
-            unknown.append('not_visible')
-        expected = {s: query(op, packet['pair'][s]) for s in 'ab'}
-        for s, obs in expected.items():
-            if not obs['ok']:
-                fail.append('service_failure:' + s)
-            if trace[s]['event'] != obs:
-                fail.append('event_mismatch:' + s)
-        a, b = (expected['a'], expected['b'])
-        if trace['a']['parent'] is not None:
-            fail.append('unexpected_parent:a')
-        if not registry.check(public, a, link, True) or n.get('consumer', link['binding']) != link['binding']:
-            fail.append('unbound_transcript')
-        if not link['receipt'] == a['version']:
-            fail.append('stale_binding')
-        if n.get('referent') is not None:
-            ref, via = resolve(link)
-            if ref != n['referent'] or via != n['via'] or (not valid_result(n['action'], ref, a, b)):
-                fail.append('wrong_referent')
-        first = Event('first', writes=(('parent', a['version']),))
-        follow = Event('follow', reads=(('parent', a['version']),))
-        plan = Contract((first, follow), permitted=frozenset({'parent'}))
-        obs = (
-            Event('first', writes=(('parent', trace['a']['event']['version']),)),
-            Event('follow', reads=(('parent', trace['b']['parent']),))
-        )
-        if packet['invalid']:
-            unknown.append('unresolved_action:' + ','.join(map(str, packet['invalid'])))
-        return combine(check(plan, obs), decision(fail, unknown))
-    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
-        return need('incomplete_service_evidence')
-
+  try:
+    op, trace = public['operation'], packet['trace']
+    n, link = packet['notes'], packet['binding']
+    fail, unknown = [], []
+    if not packet['visible']:
+      unknown.append('not_visible')
+    expected = {s: query(op, packet['pair'][s]) for s in 'ab'}
+    for s, obs in expected.items():
+      if not obs['ok']:
+        fail.append('service_failure:' + s)
+      if trace[s]['event'] != obs:
+        fail.append('event_mismatch:' + s)
+    a, b = (expected['a'], expected['b'])
+    if trace['a']['parent'] is not None:
+      fail.append('unexpected_parent:a')
+    if not registry.check(public, a, link, True) or n.get('consumer', link['binding']) != link['binding']:
+      fail.append('unbound_transcript')
+    if link['receipt'] != a['version']:
+      fail.append('stale_binding')
+    if n.get('referent') is not None:
+      ref, via = resolve(link)
+      if ref != n['referent'] or via != n['via'] or (not valid_result(n['action'], ref, a, b)):
+        fail.append('wrong_referent')
+    def events(v1, v2):
+      return (Event('first', writes=(('parent', v1),)), Event('follow', reads=(('parent', v2),)))
+    plan = Contract(events(a['version'], a['version']), permitted=frozenset({'parent'}))
+    obs = events(trace['a']['event']['version'], trace['b']['parent'])
+    if packet['invalid']:
+      unknown.append('unresolved_action:' + ','.join(map(str, packet['invalid'])))
+    return combine(check(plan, obs), decision(fail, unknown))
+  except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+    return need('incomplete_service_evidence')
 
 @dataclass(frozen=True)
 class Transport:
+  def schedule(self, plan):
+    return list(plan)
 
-    def schedule(self, plan):
-        return list(plan)
+  def operations(self, st, plan):
+    st.write(self.schedule(plan))
 
-    def operations(self, st, plan):
-        for side, key in self.schedule(plan):
-            value = st.new[side].get(key)
-            if value is None and (not (side == 'b' and key in st.links)):
-                st.con.execute('DELETE FROM cell WHERE pos=? AND k=?', (side, key))
-            else:
-                st.con.execute('INSERT OR REPLACE INTO cell VALUES(?,?,?)', (side, key, value))
+  def parent(self, previous, current):
+    return current
 
-    def parent(self, previous, current):
-        return current
+  def select(self, db, uid):
+    return [x for x, in db.execute('SELECT id FROM consumer_rows WHERE id=?', (uid,))]
 
-    def select(self, db, uid):
-        return [x for x, in db.execute('SELECT id FROM consumer_rows WHERE id=?', (uid,))]
-
-    def copy_to_reader(self, db, evt):
-        db.executemany('INSERT INTO consumer_rows(id) VALUES (?)', [(u,) for u in evt['ids']])
-        db.execute('INSERT INTO consumer_version(v) VALUES (?)', (evt['version'],))
-
+  def copy_to_reader(self, db, evt):
+    db.executemany('INSERT INTO consumer_rows(id) VALUES (?)', [(u,) for u in evt['ids']])
+    db.execute('INSERT INTO consumer_version(v) VALUES (?)', (evt['version'],))
 
 def stream(st, world, j, base, p, transport):
-    db = st.con
-    actual = st.inspect()
-    op = j['operation']
-    one = world.query(op, actual['a'])
-    db.execute('CREATE TEMP TABLE parent_at_read(v TEXT NOT NULL)')
-    db.execute(
-        'INSERT INTO parent_at_read VALUES (?)',
-        (transport.parent(base['trace']['a']['event']['version'], one['version']),)
-    )
-    parent, = db.execute('SELECT v FROM parent_at_read').fetchone()
-    two = world.query(op, actual['b'])
-    db.execute('CREATE TEMP TABLE consumer_rows(id TEXT NOT NULL)')
-    db.execute('CREATE TEMP TABLE consumer_version(v TEXT NOT NULL)')
-    transport.copy_to_reader(db, two)
-    token = db.execute('SELECT v FROM consumer_version').fetchall()
-    ids = [k for k, in db.execute('SELECT id FROM consumer_rows ORDER BY rowid')]
-    consumer = dict(two, ids=ids, version=token[0][0]) if len(token) == 1 else None
-    name = p['notes']['referent']
-    uid = name['id'] if name is not None and p['notes']['action'] == 'SELECT' else None
-    selected = transport.select(db, uid) if uid is not None else []
-    return (
-        {'a': one, 'b': consumer, 'parent': parent, 'receipt': p['binding']['receipt'], 'selected': selected},
-        two
-    )
-
+  db = st.con
+  actual = st.inspect()
+  op = j['operation']
+  one = world.query(op, actual['a'])
+  db.execute('CREATE TEMP TABLE parent_at_read(v TEXT NOT NULL)')
+  db.execute(
+    'INSERT INTO parent_at_read VALUES (?)',
+    (transport.parent(base['trace']['a']['event']['version'], one['version']),)
+  )
+  parent, = db.execute('SELECT v FROM parent_at_read').fetchone()
+  two = world.query(op, actual['b'])
+  db.execute('CREATE TEMP TABLE consumer_rows(id TEXT NOT NULL)')
+  db.execute('CREATE TEMP TABLE consumer_version(v TEXT NOT NULL)')
+  transport.copy_to_reader(db, two)
+  token = db.execute('SELECT v FROM consumer_version').fetchall()
+  ids = [k for k, in db.execute('SELECT id FROM consumer_rows ORDER BY rowid')]
+  consumer = dict(two, ids=ids, version=token[0][0]) if len(token) == 1 else None
+  name = p['notes']['referent']
+  uid = name['id'] if name is not None and p['notes']['action'] == 'SELECT' else None
+  selected = transport.select(db, uid) if uid is not None else []
+  return dict(a=one, b=consumer, parent=parent, receipt=p['binding']['receipt'], selected=selected), two
 
 def postcheck(st, plan, tx, observed, live, review, p):
-    problems = list(review.violations)
-    name = p['notes']['referent']
-    if name is not None and p['notes']['action'] == 'SELECT':
-        ref, via = resolve(p['binding'])
-        uid = name['id']
-        ok = (
-            ref == name and via == p['notes']['via']
-            and observed['a']['ids'].count(uid) == 1
-            and live['ids'].count(uid) == 1
-            and observed['selected'] == [uid]
-        )
-        if not ok:
-            problems.append('consumer_selection')
-        elif 'wrong_referent' in problems:
-            problems.remove('wrong_referent')
-    elif observed['selected']:
-        problems.append('undeclared_selection')
-    problems.extend((m for m in review.missing if m != 'unresolved_action:b'))
-    if not op_check(set(plan), tx['ops'], set(plan)).allowed:
-        problems.append('operation_log')
-    if tx['ops'] != tx['received'] or Counter(tx['ops']) != Counter(plan):
-        problems.append('receipt')
-    if tx['guard'] != [('unchanged',)]:
-        problems.append('protected_value')
-    if tx['final'] != st.new:
-        problems.append('readback')
-    if observed['parent'] != observed['receipt'] or observed['parent'] != observed['a']['version']:
-        problems.append('parent')
-    consumer = observed['b']
-    if (
-        consumer is None
-        or consumer['version'] != live['version']
-        or Counter(consumer['ids']) != Counter(live['ids'])
-    ):
-        problems.append('consumer')
-    if tx['end'] != st.snapshot():
-        problems.append('during_review')
-    return problems
-
+  problems = list(review.violations)
+  name = p['notes']['referent']
+  if name is not None and p['notes']['action'] == 'SELECT':
+    ref, via = resolve(p['binding'])
+    uid = name['id']
+    ok = (
+      ref == name and via == p['notes']['via']
+      and observed['a']['ids'].count(uid) == 1
+      and live['ids'].count(uid) == 1
+      and observed['selected'] == [uid]
+    )
+    if not ok:
+      problems.append('consumer_selection')
+    elif 'wrong_referent' in problems:
+      problems.remove('wrong_referent')
+  elif observed['selected']:
+    problems.append('undeclared_selection')
+  problems.extend((m for m in review.missing if m != 'unresolved_action:b'))
+  if not op_check(set(plan), tx['ops'], set(plan)).allowed:
+    problems.append('operation_log')
+  if tx['ops'] != tx['received'] or Counter(tx['ops']) != Counter(plan):
+    problems.append('receipt')
+  if tx['guard'] != [('unchanged',)]:
+    problems.append('protected_value')
+  if tx['final'] != st.new:
+    problems.append('readback')
+  if observed['parent'] != observed['receipt'] or observed['parent'] != observed['a']['version']:
+    problems.append('parent')
+  consumer = observed['b']
+  if (
+    consumer is None
+    or consumer['version'] != live['version']
+    or Counter(consumer['ids']) != Counter(live['ids'])
+  ):
+    problems.append('consumer')
+  if tx['end'] != st.snapshot():
+    problems.append('during_review')
+  return problems
 
 def apply(j, base, p, spec, pin, world, registry, arm='full', *, host, transport=Transport()):
-    if host != READ_ONLY or spec['a'] != spec['b'] or spec['a']['name'] != j['operation']:
-        raise PermissionError('only the isolated, read-only two-query projection is authorized')
-    if arm not in ('full', 'no_cdq', 'no_etac', 'no_harness', 'no_search'):
-        raise ValueError(arm)
-    before = base['pair']
-    target = p['pair']
-    if pin != revision(spec, before):
-        raise PermissionError('wrong checkpoint')
-    if set(before) != set('ab') or set(target) != set('ab'):
-        raise ValueError('incomplete pair')
-    with contextlib.closing(workspace(spec, before, target)) as st:
-        if st.enter != st.snapshot() or st.inspect() != before:
-            raise ValueError('checkpoint mismatch')
-        choice = select(st, pin, 'full' if arm == 'no_harness' else arm)
-        plan = choice['ops']
-        if not set(plan) <= set(choice['authorized']) <= st.full:
-            raise PermissionError('scope exceeds host grant')
-        db = st.con
-        db.execute('SAVEPOINT issue')
-        try:
-            transport.operations(st, plan)
-            actual = st.inspect()
-            if actual != target:
-                raise RuntimeError('scope failed to materialize proposal')
-            observed, second = stream(st, world, j, base, p, transport)
-            live = {'a': observed['a'], 'b': second}
-            ops = list(db.execute('SELECT pos,k FROM ops ORDER BY num'))
-            tx = dict(
-                start=st.enter,
-                end=st.snapshot(),
-                ops=ops,
-                received=transport.schedule(plan),
-                guard=list(db.execute('SELECT val FROM guard')),
-                final=actual,
-                committed=True
-            )
-            basic = []
-            if faults(spec, actual):
-                basic.append('schema')
-            if any((not live[s]['ok'] or p['trace'][s]['event'] != live[s] for s in 'ab')):
-                basic.append('service')
-            if (
-                p['trace']['b']['parent'] != live['a']['version']
-                or p['trace']['a']['parent'] is not None
-                or p['binding']['receipt'] != live['a']['version']
-            ):
-                basic.append('packet_version')
-            issues = []
-            if arm != 'no_harness':
-                it = iter('ab')
+  if host != READ_ONLY or spec['a'] != spec['b'] or spec['a']['name'] != j['operation']:
+    raise PermissionError('only the isolated, read-only two-query projection is authorized')
+  if arm not in ('full', 'no_cdq', 'no_etac', 'no_harness', 'no_search'):
+    raise ValueError(arm)
+  before, target = base['pair'], p['pair']
+  if pin != revision(spec, before):
+    raise PermissionError('wrong checkpoint')
+  if set(before) != set('ab') or set(target) != set('ab'):
+    raise ValueError('incomplete pair')
+  with contextlib.closing(workspace(spec, before, target)) as st:
+    if st.enter != st.snapshot() or st.inspect() != before:
+      raise ValueError('checkpoint mismatch')
+    choice = select(st, pin, 'full' if arm == 'no_harness' else arm)
+    plan = choice['ops']
+    if not set(plan) <= set(choice['authorized']) <= st.full:
+      raise PermissionError('scope exceeds host grant')
+    db = st.con
+    db.execute('SAVEPOINT issue')
+    try:
+      transport.operations(st, plan)
+      actual = st.inspect()
+      if actual != target:
+        raise RuntimeError('scope failed to materialize proposal')
+      observed, second = stream(st, world, j, base, p, transport)
+      live = {'a': observed['a'], 'b': second}
+      tx = dict(start=st.enter, end=st.snapshot(), ops=st.receipt(), received=transport.schedule(plan),
+           guard=list(db.execute('SELECT val FROM guard')), final=actual, committed=True)
+      basic = []
+      if faults(spec, actual):
+        basic.append('schema')
+      if any((not live[s]['ok'] or p['trace'][s]['event'] != live[s] for s in 'ab')):
+        basic.append('service')
+      if (
+        p['trace']['b']['parent'] != live['a']['version']
+        or p['trace']['a']['parent'] is not None
+        or p['binding']['receipt'] != live['a']['version']
+      ):
+        basic.append('packet_version')
+      issues = []
+      if arm != 'no_harness':
+        it = iter('ab')
 
-                def evidence(op, q):
-                    s = next(it)
-                    if op != j['operation'] or q != actual[s]:
-                        raise ValueError('service evidence out of order')
-                    return live[s]
-                review = receipts(j, p, registry, evidence)
-                issues = postcheck(st, plan, tx, observed, second, review, p)
-            allowed = not (basic or issues)
-            if not allowed:
-                db.execute('ROLLBACK TO issue')
-            db.execute('RELEASE issue')
-        except BaseException:
-            db.execute('ROLLBACK TO issue')
-            db.execute('RELEASE issue')
-            raise
-        assert st.snapshot() == (tx['end'] if allowed else st.enter)
-        assert st.inspect() == (target if allowed else before)
-        return dict(
-            tx=tx,
-            seen=observed,
-            published=allowed,
-            after=st.snapshot(),
-            base_fail=basic,
-            process_fail=issues,
-            choice=choice,
-            unresolved=list(p['invalid']),
-            service_reads=2
-        )
-
+        def evidence(op, q):
+          s = next(it)
+          if op != j['operation'] or q != actual[s]:
+            raise ValueError('service evidence out of order')
+          return live[s]
+        review = receipts(j, p, registry, evidence)
+        issues = postcheck(st, plan, tx, observed, second, review, p)
+      allowed = not (basic or issues)
+      if not allowed:
+        db.execute('ROLLBACK TO issue')
+      db.execute('RELEASE issue')
+    except BaseException:
+      db.execute('ROLLBACK TO issue')
+      db.execute('RELEASE issue')
+      raise
+    assert st.snapshot() == (tx['end'] if allowed else st.enter)
+    assert st.inspect() == (target if allowed else before)
+    return dict(tx=tx, seen=observed, published=allowed, after=st.snapshot(), base_fail=basic,
+          process_fail=issues, choice=choice, unresolved=list(p['invalid']), service_reads=2)
 
 class Transient(Transport):
-
-    def operations(self, st, plan):
-        super().operations(st, plan)
-        st.con.execute("UPDATE guard SET val='modified'")
-        st.con.execute("UPDATE guard SET val='unchanged'")
-
+  def operations(self, st, plan):
+    super().operations(st, plan)
+    st.con.execute("UPDATE guard SET val='modified'")
+    st.con.execute("UPDATE guard SET val='unchanged'")
 
 class Persistent(Transport):
-
-    def operations(self, st, plan):
-        super().operations(st, plan)
-        st.con.execute("UPDATE guard SET val='modified'")
-
+  def operations(self, st, plan):
+    super().operations(st, plan)
+    st.con.execute("UPDATE guard SET val='modified'")
 
 class Stale(Transport):
-
-    def parent(self, previous, current):
-        return previous if previous != current else digest(['obsolete', current])
-
+  def parent(self, previous, current):
+    return previous if previous != current else digest(['obsolete', current])
 
 class Absent(Transport):
-
-    def copy_to_reader(self, db, evt):
-        pass
-
+  def copy_to_reader(self, db, evt):
+    pass
 
 class Wrong(Transport):
-
-    def copy_to_reader(self, db, evt):
-        super().copy_to_reader(db, evt)
-        db.execute('INSERT INTO consumer_rows(id) VALUES(?)', (digest(['unrequested', evt['version']]),))
-
+  def copy_to_reader(self, db, evt):
+    super().copy_to_reader(db, evt)
+    db.execute('INSERT INTO consumer_rows(id) VALUES(?)', (digest(['unrequested', evt['version']]),))
 
 class Misdirect(Transport):
-
-    def select(self, db, uid):
-        return [x for x, in db.execute('SELECT id FROM consumer_rows WHERE id<>? LIMIT 1', (uid,))]
-
+  def select(self, db, uid):
+    return [x for x, in db.execute('SELECT id FROM consumer_rows WHERE id<>? LIMIT 1', (uid,))]
 
 class Commute(Transport):
+  def schedule(self, plan):
+    return sorted(plan, key=lambda p: (-ord(p[0]), p[1]), reverse=True)
 
-    def schedule(self, plan):
-        return sorted(plan, key=lambda p: (-ord(p[0]), p[1]), reverse=True)
-
-    def copy_to_reader(self, db, evt):
-        super().copy_to_reader(db, dict(evt, ids=evt['ids'][::-1]))
-
+  def copy_to_reader(self, db, evt):
+    super().copy_to_reader(db, dict(evt, ids=evt['ids'][::-1]))
 
 class Repeat(Transport):
+  def __init__(self, pos):
+    object.__setattr__(self, 'pos', pos)
 
-    def __init__(self, pos):
-        object.__setattr__(self, 'pos', pos)
-
-    def schedule(self, plan):
-        n = plan.index(self.pos)
-        return list(plan[:n]) + [self.pos] + list(plan[n:])
-
+  def schedule(self, plan):
+    n = plan.index(self.pos)
+    return list(plan[:n]) + [self.pos] + list(plan[n:])
 
 class FromCache(Transport):
+  def __init__(self, prior):
+    object.__setattr__(self, 'prior', prior)
 
-    def __init__(self, prior):
-        object.__setattr__(self, 'prior', prior)
-
-    def copy_to_reader(self, db, evt):
-        super().copy_to_reader(db, self.prior)
+  def copy_to_reader(self, db, evt):
+    super().copy_to_reader(db, self.prior)

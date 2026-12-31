@@ -18,3 +18,6 @@ __pycache__/
 *prepared*/
 *frozen*/
 *upstream*/
+study/
+build/
+dist/

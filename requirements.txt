@@ -1,2 +1,0 @@
-# CPython 3.12, SQLite FTS5 and JSON. No external packages for replay.
-# Optional intervals only: numpy==2.3.5 (see pyproject.toml).

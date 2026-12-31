@@ -1,222 +1,152 @@
-from __future__ import annotations
-
-from collections.abc import Callable, Mapping, Sequence
+"""Adaptive ETAC for versioned documents and downstream readers."""
+import sqlite3
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from copy import deepcopy
-from dataclasses import asdict, replace
-import sqlite3
-
+from dataclasses import asdict
 from . import search_store as store
 from .search_core.anchor import acquire_sufficient_anchor
-from .search_core.contracts import passed, rejected
-from .search_core.contraction import ContractionTermination, contract_sufficient_anchor
-from .search_core.envelope import EnvelopeConstructionKind, RecoveryEnvelope, RecoveryEnvelopeLadder
-
-__all__ = ["recover"]
-
+from .search_core.contracts import RecoveryEvaluation
+from .search_core.contraction import contract_sufficient_anchor
+from .search_core.envelope import RecoveryEnvelopeLadder
 
 @contextmanager
-def _temporary(db, name):
-    db.execute(f"SAVEPOINT {name}")
-    try:
-        yield
-    finally:
-        db.execute(f"ROLLBACK TO {name}")
-        db.execute(f"RELEASE {name}")
-
-
-def _check_queries(queries):
-    if (not isinstance(queries, Sequence) or isinstance(queries, (str, bytes))
-            or not queries or not all(isinstance(q, str) for q in queries)):
-        raise ValueError("continuations must supply a nonempty sequence of query strings")
-    return tuple(queries)
-
+def trial(db):
+  db.execute("SAVEPOINT probe")
+  try:
+    yield
+  finally:
+    db.execute("ROLLBACK TO probe")
+    db.execute("RELEASE probe")
 
 class _Readers:
+  def __init__(self, first, follow):
+    self.first, self.follow, self.observed = first, follow, None
 
-    def __init__(self, first, continuations):
-        self.first = first
-        self.continuations = continuations if callable(continuations) else _check_queries(continuations)
-        self.observed = None
+  def observe(self, db):
+    first = store.find(db, self.first, 1)
+    mark = store.fingerprint(first)
+    if self.observed is None:
+      self.observed = mark
+      q = self.follow(deepcopy(first)) if callable(self.follow) else self.follow
+      if (not isinstance(q, Sequence) or isinstance(q, (str,bytes)) or not q
+          or not all(isinstance(s,str) for s in q)):
+        raise ValueError("invalid follow-up queries")
+      self.queries = tuple(q)
+    if mark != self.observed:
+      return [mark], [first]
+    skip = [r["key"] for r in first]
+    rows = [first] + [store.find(db,q,2,skip) for q in self.queries]
+    return list(map(store.fingerprint, rows)), rows
 
-    def observe(self, db):
-        first = store.find(db, self.first, 1)
-        fingerprint = store.fingerprint(first)
-        if self.observed is None:
-            self.observed = fingerprint
-            queries = self.continuations
-            if callable(queries):
-                queries = _check_queries(queries(deepcopy(first)))
-            self.queries = queries
-        if fingerprint != self.observed:
-            return [fingerprint], [first]
-        skip = [r["key"] for r in first]
-        rows = [first] + [store.find(db, q, 2, skip) for q in self.queries]
-        return [store.fingerprint(x) for x in rows], rows
+def choose(db, task, readers, method, limit, start):
+  tests, trace, cache = [], [], {}
+  domain = tuple(store.delta(task))
+  required = reference = prefix = None
 
+  def plan(scope, route, **extra):
+    if len(tests) != len(trace) or len(tests) > limit + 1:
+      raise RuntimeError("invalid accounting")
+    result = dict(method=method, scope=sorted(scope), route=route, tests=tests, **extra)
+    return result, trace, required, reference
 
-class _JointSearch:
+  def probe(keys):
+    nonlocal required, reference, prefix
+    scope = list(keys)
+    if keys != tuple(sorted(set(keys))):
+      raise ValueError("invalid scope")
+    if keys in cache:
+      trace.append(dict(scope=scope, log=[], kind="cache", queries=0))
+      data = cache[keys]
+    else:
+      # Pin the mandatory prefix once, roll back only extensions.
+      if required is None:
+        if keys != domain:
+          raise RuntimeError("expected full anchor")
+        mode, base = "anchor", []
+      elif prefix is None:
+        if scope != required:
+          raise RuntimeError("invalid prefix")
+        store.materialize(db,task,scope)
+        prefix = store.state(db)
+        mode, base = "prefix", required
+      else:
+        mode, base = "extension", required
+      expected = prefix or start
+      if not set(base) <= set(scope) or store.state(db) != expected:
+        raise RuntimeError("invalid trial start")
+      extra = [k for k in keys if k not in base]
+      with trial(db):
+        store.materialize(db,task,extra)
+        log = store.receipt(db,task,scope,base+extra)
+        reads, _ = readers.observe(db)
+        data = dict(scope=scope, reads=reads, log=log, signature=store.state(db))
+      if store.state(db) != expected:
+        raise RuntimeError("trial leaked")
+      if required is None:
+        reference = reads
+        required = sorted(set(keys) & {k for row in reads for k,_ in row})
+      cost = log[len(base):] if mode == "extension" else log
+      trace.append(dict(scope=scope, log=cost, kind=mode, queries=len(reads)))
+      cache[keys] = data
+    ok = data["reads"] == reference
+    row = dict(kind="trial" if tests else "anchor", ok=ok, **data)
+    tests.append(row)
+    if keys:
+      evidence = dict(snapshot=data["signature"], receipt=store.sig(row))
+      return RecoveryEvaluation(keys, ok, evidence=evidence)
 
-    def __init__(self, db, task, readers):
-        self.db, self.task, self.readers = db, task, readers
-        self.start = store.state(db)
-        self.cache, self.trace, self.tests = {}, [], []
-        self.required = self.prefix = self.reference = None
+  if method == "Full":
+    return plan(task["patch"], "all")
+  if not domain:
+    return plan([], "identical")
+  anchor = acquire_sufficient_anchor(RecoveryEnvelopeLadder.broad(domain, start), probe)
+  if not anchor.anchor_scope:
+    raise RuntimeError("no anchor")
+  if required == list(domain):
+    return plan(domain, "all_required")
+  probe(tuple(required))
+  if tests[-1]["ok"]:
+    return plan(required, "lower_bound")
+  if method == "TraceGuard":
+    return plan(domain, "fallback_full")
+  free = tuple(k for k in domain if k not in required)
+  sol = contract_sufficient_anchor(anchor, probe, free, budget=limit+1-len(tests),
+                                   non_removable_units=tuple(required))
+  route = "contract" if sol.certificate.issued else "budget"
+  return plan(sol.selected_scope, route, cert=asdict(sol.certificate),
+              termination=sol.termination_reason.value, pinned=required)
 
-    def _execute(self, scope, order):
-        events = store.receipt(self.db, self.task, scope, order)
-        readings, _ = self.readers.observe(self.db)
-        return dict(scope=scope, reads=readings, log=events, signature=store.state(self.db))
-
-    def check(self, scope):
-        key = tuple(scope)
-        scope = list(key)
-        if key != tuple(sorted(set(scope))):
-            raise ValueError("scope must have distinct keys in sorted order")
-        if key in self.cache:
-            self.trace.append(dict(scope=scope, log=[], kind="cache", queries=0))
-            return self.cache[key]
-
-        if self.required is None:
-            if scope != store.delta(self.task):
-                raise RuntimeError("the first probe must be the broad anchor")
-            with _temporary(self.db, "whole"):
-                store.materialize(self.db, self.task, scope)
-                result = self._execute(scope, scope)
-            if store.state(self.db) != self.start:
-                raise RuntimeError("anchor leaked into checkpoint")
-            self.reference = result["reads"]
-            seen = {k for reading in self.reference for k, _ in reading}
-            self.required = sorted(seen.intersection(scope))
-            kind, charged = "anchor", result["log"]
-        else:
-            if not set(self.required).issubset(scope):
-                raise RuntimeError("mandatory document removed")
-            initial = self.prefix is None
-            if initial:
-                if scope != self.required:
-                    raise RuntimeError("the pinned prefix must be tested first")
-                store.materialize(self.db, self.task, scope)
-                self.prefix = store.state(self.db)
-            if store.state(self.db) != self.prefix:
-                raise RuntimeError("prefix changed before extension")
-            extra = [k for k in scope if k not in self.required]
-            with _temporary(self.db, "extras"):
-                store.materialize(self.db, self.task, extra)
-                result = self._execute(scope, self.required + extra)
-            if self.prefix != store.state(self.db):
-                raise RuntimeError("extension leaked into prefix")
-            kind = "prefix" if initial else "extension"
-            charged = result["log"] if initial else result["log"][len(self.required):]
-
-        self.trace.append(dict(scope=scope, log=charged, kind=kind, queries=len(result["reads"])))
-        self.cache[key] = result
-        return result
-
-    def tryout(self, scope):
-        result = self.check(scope)
-        ok = result["reads"] == self.reference
-        row = dict(kind="trial" if self.tests else "anchor", ok=ok, **result)
-        self.tests.append(row)
-        if not scope:  # Only the prefix probe may test a no-op.
-            return None
-        return replace((passed if ok else rejected)(tuple(scope)),
-                       evidence={"snapshot": result["signature"], "receipt": store.sig(row)})
-
-    def choose(self, method, limit):
-        def plan(scope, route, **kw):
-            if len(self.tests) != len(self.trace) or len(self.tests) > limit + 1:
-                raise RuntimeError("invalid search accounting")
-            return dict(method=method, scope=sorted(scope), route=route, tests=self.tests, **kw)
-
-        if method == "Full":
-            return plan(self.task["patch"], "all")
-        domain = tuple(store.delta(self.task))
-        if not domain:
-            return plan([], "identical")
-        ladder = RecoveryEnvelopeLadder((RecoveryEnvelope(
-            "all", 0, domain, EnvelopeConstructionKind.BROAD_RECOVERABLE,
-            {"coverage": "next_query_determined_during_execution"}, {"source": self.start},
-        ),))
-        anchor = acquire_sufficient_anchor(ladder, self.tryout)
-        if not anchor.anchor_scope or len(self.tests) != 1 or not self.tests[0]["ok"]:
-            raise RuntimeError("broad anchor not established")
-
-        if self.required == list(domain):
-            return plan(domain, "all_required")
-        self.tryout(self.required)
-        if self.tests[-1]["ok"]:
-            return plan(self.required, "lower_bound")
-        if method == "TraceGuard":
-            return plan(domain, "fallback_full")
-
-        free = tuple(k for k in domain if k not in self.required)
-        contracted = contract_sufficient_anchor(
-            anchor, self.tryout, free, budget=limit + 1 - len(self.tests),
-            non_removable_units=tuple(self.required),
-        )
-        if not contracted.known_sufficient or contracted.termination_reason not in (
-            ContractionTermination.COMPLETE, ContractionTermination.SEARCH_BUDGET_EXHAUSTED,
-        ):
-            raise RuntimeError("invalid or indeterminate contraction")
-        return plan(contracted.selected_scope, "contract" if contracted.certificate.issued else "budget",
-                    cert=asdict(contracted.certificate), termination=contracted.termination_reason.value,
-                    pinned=self.required)
-
-
-def recover(
-    old: Mapping[str, dict],
-    patch: Mapping[str, dict],
-    first: str,
-    continuations: Sequence[str] | Callable[[list[dict]], Sequence[str]],
-    *,
-    method: str = "MSCR",
-    limit: int = 6,
-    protected: Mapping[str, str] | None = None,
-) -> dict:
-    if method not in ("MSCR", "TraceGuard", "Full"):
-        raise ValueError("unknown recovery method")
-    if type(limit) is not int or limit < 1:
-        raise ValueError("limit must allow at least one post-anchor probe")
-    if not isinstance(first, str):
-        raise ValueError("first must be a query string")
-    fields = dict(protected or {})
-    if "first" in fields and fields["first"] != first:
-        raise ValueError("conflicting protected first query")
-    fields["first"] = first
-    if not all(isinstance(k, str) and isinstance(v, str) for k, v in fields.items()):
-        raise ValueError("protected fields must have string keys and values")
-    task = dict(old=deepcopy(dict(old)), patch=deepcopy(dict(patch)), protected=fields)
-    for items in (task["old"], task["patch"]):
-        for k, doc in items.items():
-            if (not isinstance(k, str) or not k or not isinstance(doc, dict)
-                    or not all(isinstance(doc.get(f), str) for f in ("title", "text"))):
-                raise ValueError("expected nonempty document keys and string title/text fields")
-
-    with closing(sqlite3.connect(":memory:")) as db:
-        store.initialize(db, task)
-        readers = _Readers(first, continuations)
-        branch = _JointSearch(db, task, readers)
-        with _temporary(db, "isolated_search"):
-            plan = branch.choose(method, limit)
-        if db.in_transaction or store.state(db) != branch.start:
-            raise RuntimeError("trial leaked into checkpoint")
-
-        db.execute("BEGIN")
-        try:
-            scope = plan["scope"]
-            store.materialize(db, task, scope)
-            receipt = store.receipt(db, task, scope, scope)
-            reads, docs = readers.observe(db)
-            if branch.reference is not None and reads != branch.reference:
-                raise RuntimeError("final reads differ from the anchor")
-            if dict(db.execute("SELECT k,v FROM protected")) != fields:
-                raise RuntimeError("protected state changed")
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-
-        return dict(plan=plan, trace=branch.trace, checkpoint=branch.start, reads=reads,
-                    receipt=receipt, application_hash=store.state(db), mandatory=branch.required,
-                    documents=docs)
+def recover(old, patch, first, continuations, *, method="MSCR", limit=6, protected=None):
+  if method not in ("MSCR","TraceGuard","Full") or type(limit) != int or limit < 1:
+    raise ValueError("invalid search policy")
+  fields = dict(protected or {})
+  if fields.setdefault("first",first) != first or not isinstance(first,str):
+    raise ValueError("invalid protected query")
+  if not all(isinstance(x,str) for x in (*fields,*fields.values())):
+    raise ValueError("invalid protected fields")
+  task = dict(old=deepcopy(dict(old)), patch=deepcopy(dict(patch)), protected=fields)
+  for items in (task["old"],task["patch"]):
+    for k, doc in items.items():
+      if (not isinstance(k,str) or not k or not isinstance(doc,dict)
+          or not all(isinstance(doc.get(f),str) for f in ("title","text"))):
+        raise ValueError("invalid document")
+  with closing(sqlite3.connect(":memory:")) as db:
+    store.initialize(db,task)
+    start, readers = store.state(db), _Readers(first,continuations)
+    with trial(db):
+      plan, trace, required, reference = choose(db,task,readers,method,limit,start)
+    if db.in_transaction or store.state(db) != start:
+      raise RuntimeError("checkpoint changed")
+    with db:
+      db.execute("BEGIN")
+      scope = plan["scope"]
+      store.materialize(db,task,scope)
+      receipt = store.receipt(db,task,scope,scope)
+      reads, docs = readers.observe(db)
+      if reference is not None and reads != reference:
+        raise RuntimeError("reader mismatch")
+      if dict(db.execute("SELECT k,v FROM protected")) != fields:
+        raise RuntimeError("protected state changed")
+    return dict(plan=plan, trace=trace, checkpoint=start, reads=reads, receipt=receipt,
+                application_hash=store.state(db), mandatory=required, documents=docs)

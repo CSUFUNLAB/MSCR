@@ -5,10 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mscr-research"
 version = "2.0.0"
-description = "Sufficiency-constrained selective recovery for multi-agent workflows"
 requires-python = ">=3.12"
 readme = "README.md"
-dependencies = []
 
 [project.optional-dependencies]
 intervals = ["numpy==2.3.5"]
@@ -16,4 +14,3 @@ intervals = ["numpy==2.3.5"]
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["mscr*"]
-namespaces = false

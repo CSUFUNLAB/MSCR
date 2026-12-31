@@ -3,207 +3,195 @@ from dataclasses import dataclass
 from collections import Counter, defaultdict
 from itertools import combinations
 
-
 @dataclass(frozen=True)
 class Event:
-    name: str
-    reads: tuple = ()
-    writes: tuple = ()
-    effects: tuple = ()
-
+  name: str
+  reads: tuple = ()
+  writes: tuple = ()
+  effects: tuple = ()
 
 @dataclass(frozen=True)
 class Contract:
-    events: tuple
-    edges: tuple = ()
-    initial: tuple = ()
-    permitted: frozenset = frozenset()
-    protected: frozenset = frozenset()
-    effects: frozenset = frozenset()
-    complete: bool = True
-
+  events: tuple
+  edges: tuple = ()
+  initial: tuple = ()
+  permitted: frozenset = frozenset()
+  protected: frozenset = frozenset()
+  effects: frozenset = frozenset()
+  complete: bool = True
 
 @dataclass(frozen=True)
 class Decision:
-    state: str
-    violations: tuple = ()
-    missing: tuple = ()
+  state: str
+  violations: tuple = ()
+  missing: tuple = ()
 
-    @property
-    def allowed(self):
-        return self.state in ('pass', 'equivalent')
+  @property
+  def allowed(self):
+    return self.state in ('pass', 'equivalent')
 
-    def as_dict(self):
-        return dict(state=self.state, violations=list(self.violations), missing=list(self.missing))
-
+  def as_dict(self):
+    return dict(state=self.state, violations=list(self.violations), missing=list(self.missing))
 
 def decision(fail=(), unknown=(), changed=False):
-    f = tuple(dict.fromkeys(fail))
-    u = tuple(dict.fromkeys(unknown))
-    return Decision('reject' if f else 'review' if u else 'equivalent' if changed else 'pass', f, u)
-
+  f = tuple(dict.fromkeys(fail))
+  u = tuple(dict.fromkeys(unknown))
+  return Decision('reject' if f else 'review' if u else 'equivalent' if changed else 'pass', f, u)
 
 def combine(*parts):
-    return decision(
-        [v for p in parts for v in p.violations],
-        [v for p in parts for v in p.missing],
-        any((p.state == 'equivalent' for p in parts))
-    )
-
+  return decision(
+    [v for p in parts for v in p.violations],
+    [v for p in parts for v in p.missing],
+    any((p.state == 'equivalent' for p in parts))
+  )
 
 def need(reason):
-    return decision(unknown=(reason,))
-
+  return decision(unknown=(reason,))
 
 def deny(reason):
-    return decision(fail=(reason,))
-
+  return decision(fail=(reason,))
 
 def check(contract, observed, *, complete=True):
-    try:
-        return _check(contract, tuple(observed), complete)
-    except (AttributeError, KeyError, ValueError, TypeError, IndexError):
-        return need('unreadable_evidence')
-
+  try:
+    return _check(contract, tuple(observed), complete)
+  except (AttributeError, KeyError, ValueError, TypeError, IndexError):
+    return need('unreadable_evidence')
 
 def _check(c, obs, complete):
-    fail = []
-    unknown = []
-    expected = {e.name: e for e in c.events}
-    initial = dict(c.initial)
-    if len(expected) != len(c.events) or len(initial) != len(c.initial):
-        return need('ambiguous_contract')
-    if not c.complete:
-        unknown.append('incomplete_dependencies')
-    if not complete:
-        unknown.append('incomplete_receipts')
-    deps = {n: set() for n in expected}
-    writers = defaultdict(list)
-    initial_reads = defaultdict(list)
-    sources = {}
-    hazards = defaultdict(list)
-    for k, v in c.initial:
+  fail, unknown = [], []
+  missing = fail if complete else unknown
+  expected = {e.name: e for e in c.events}
+  initial = dict(c.initial)
+  if len(expected) != len(c.events) or len(initial) != len(c.initial):
+    return need('ambiguous_contract')
+  if not c.complete:
+    unknown.append('incomplete_dependencies')
+  if not complete:
+    unknown.append('incomplete_receipts')
+  deps = {n: set() for n in expected}
+  writers, initial_reads, hazards = (defaultdict(list) for _ in range(3))
+  sources = {}
+  for k, v in c.initial:
+    if v is None:
+      unknown.append('missing_initial_version:' + k)
+  for e in c.events:
+    if not isinstance(e.name, str) or not e.name:
+      return need('unbound_event')
+    if any((len(dict(p)) != len(p) for p in (e.reads, e.writes))):
+      return need('ambiguous_access:' + e.name)
+    if set(e.effects) - c.effects:
+      return deny('unlicensed_effect:' + e.name)
+    if len(set(e.effects)) != len(e.effects):
+      return need('ambiguous_effect:' + e.name)
+    for k, v in e.writes:
+      if k in c.protected or k not in c.permitted:
+        return deny('unlicensed_write:' + k)
+      if v is None:
+        unknown.append('missing_write_version:' + k)
+      if (k, v) in sources or (k in initial and initial[k] == v):
+        return need('ambiguous_version:' + k)
+      writers[k].append(e.name)
+      sources[k, v] = e.name
+    for effect in e.effects:
+      hazards[effect].append(e.name)
+  for first, last in c.edges:
+    if last not in deps or first not in deps:
+      return need('unbound_dependency')
+    deps[last].add(first)
+  for e in c.events:
+    for key, v in e.reads:
+      if v is None:
+        unknown.append('unspecified_read:' + key)
+      elif (key, v) in sources:
+        deps[e.name].add(sources[key, v])
+      elif key in initial and initial[key] == v:
+        initial_reads[key].append(e.name)
+      else:
+        unknown.append('unknown_producer:' + e.name + '/' + key)
+  for key, readers in initial_reads.items():
+    for writer in writers[key]:
+      deps[writer].update((r for r in readers if r != writer))
+  done = {}
+  remain = set(deps)
+  while remain:
+    ready = {s for s in remain if deps[s] <= done.keys()}
+    if not ready:
+      return need('cyclic_contract')
+    for s in ready:
+      done[s] = deps[s].union(*(done[d] for d in deps[s]))
+    remain -= ready
+  for group in (writers, hazards):
+    for k, ids in group.items():
+      for a, b in combinations(ids, 2):
+        if a not in done[b] and b not in done[a]:
+          unknown.append('unordered_effect:' + k)
+  order = tuple(e.name for e in obs)
+  counts = set(order)
+  for name in expected:
+    if name not in counts:
+      missing.append('missing_event:' + name)
+  state, seen = dict(initial), set()
+  for e in obs:
+    name = e.name
+    if name in seen:
+      fail.append('duplicate_event:' + name)
+    for k, v in e.writes:
+      if k in c.protected:
+        fail.append('protected_write:' + k)
+      if k not in c.permitted:
+        fail.append('unauthorized_write:' + k)
+    if set(e.effects) - c.effects:
+      fail.append('unauthorized_effect:' + name)
+    if name not in expected:
+      fail.append('unexpected_event:' + name)
+      continue
+    for before in sorted(deps[name] - seen):
+      if before in counts or complete:
+        fail.append('dependency:' + before + '->' + name)
+    required = expected[name]
+    for values, want, kind in ((e.reads, required.reads, 'read'), (e.writes, required.writes, 'write')):
+      table = dict(want)
+      if len(dict(values)) != len(values):
+        fail.append('duplicate_' + kind + ':' + name)
+      for key in table.keys() - dict(values).keys():
+        missing.append('missing_' + kind + ':' + name + '/' + key)
+      for key, v in values:
+        if key not in table:
+          fail.append('unexpected_' + kind + ':' + name + '/' + key)
+          continue
         if v is None:
-            unknown.append('missing_initial_version:' + k)
-    for e in c.events:
-        if not isinstance(e.name, str) or not e.name:
-            return need('unbound_event')
-        if any((len(dict(p)) != len(p) for p in (e.reads, e.writes))):
-            return need('ambiguous_access:' + e.name)
-        if set(e.effects) - c.effects:
-            return deny('unlicensed_effect:' + e.name)
-        if len(set(e.effects)) != len(e.effects):
-            return need('ambiguous_effect:' + e.name)
-        for k, v in e.writes:
-            if k in c.protected or k not in c.permitted:
-                return deny('unlicensed_write:' + k)
-            if v is None:
-                unknown.append('missing_write_version:' + k)
-            if (k, v) in sources or (k in initial and initial[k] == v):
-                return need('ambiguous_version:' + k)
-            writers[k].append(e.name)
-            sources[k, v] = e.name
-        for effect in e.effects:
-            hazards[effect].append(e.name)
-    for first, last in c.edges:
-        if last not in deps or first not in deps:
-            return need('unbound_dependency')
-        deps[last].add(first)
-    for e in c.events:
-        for key, v in e.reads:
-            if v is None:
-                unknown.append('unspecified_read:' + key)
-            elif (key, v) in sources:
-                deps[e.name].add(sources[key, v])
-            elif key in initial and initial[key] == v:
-                initial_reads[key].append(e.name)
-            else:
-                unknown.append('unknown_producer:' + e.name + '/' + key)
-    for key, readers in initial_reads.items():
-        for writer in writers[key]:
-            deps[writer].update((r for r in readers if r != writer))
-    done = {}
-    remain = set(deps)
-    while remain:
-        ready = {s for s in remain if deps[s] <= done.keys()}
-        if not ready:
-            return need('cyclic_contract')
-        for s in ready:
-            done[s] = deps[s].union(*(done[d] for d in deps[s]))
-        remain -= ready
-    for group in (writers, hazards):
-        for k, ids in group.items():
-            for a, b in combinations(ids, 2):
-                if a not in done[b] and b not in done[a]:
-                    unknown.append('unordered_effect:' + k)
-    counts = Counter((e.name for e in obs))
-    for name in expected:
-        if name not in counts:
-            (fail if complete else unknown).append('missing_event:' + name)
-    state = dict(initial)
-    seen = set()
-    for e in obs:
-        name = e.name
-        if name in seen:
-            fail.append('duplicate_event:' + name)
-        for k, v in e.writes:
-            if k in c.protected:
-                fail.append('protected_write:' + k)
-            if k not in c.permitted:
-                fail.append('unauthorized_write:' + k)
-        if set(e.effects) - c.effects:
-            fail.append('unauthorized_effect:' + name)
-        if name not in expected:
-            fail.append('unexpected_event:' + name)
-            continue
-        for before in sorted(deps[name] - seen):
-            if before in counts or complete:
-                fail.append('dependency:' + before + '->' + name)
-        required = expected[name]
-        for values, want, kind in ((e.reads, required.reads, 'read'), (e.writes, required.writes, 'write')):
-            if len(dict(values)) != len(values):
-                fail.append('duplicate_' + kind + ':' + name)
-            for key in set(dict(want)) - set(dict(values)):
-                (fail if complete else unknown).append('missing_' + kind + ':' + name + '/' + key)
-            for key, v in values:
-                if key not in dict(want):
-                    fail.append('unexpected_' + kind + ':' + name + '/' + key)
-                    continue
-                if v is None:
-                    unknown.append('missing_' + kind + '_version:' + name + '/' + key)
-                    continue
-                if dict(want)[key] is not None and v != dict(want)[key]:
-                    fail.append(('wrong_effect:' if kind == 'write' else 'wrong_version:') + name + '/' + key)
-        if Counter(e.effects) != Counter(required.effects):
-            fail.append('external_effect:' + name)
-        for key, v in e.reads:
-            if v is None:
-                continue
-            if key not in state:
-                unknown.append('unobserved_source:' + key)
-            elif state[key] is not None and state[key] != v:
-                (fail if complete else unknown).append('stale_read:' + name + '/' + key)
-        state.update(e.writes)
-        seen.add(name)
-    return decision(fail, unknown, tuple(expected) != tuple((e.name for e in obs)))
-
+          unknown.append('missing_' + kind + '_version:' + name + '/' + key)
+          continue
+        if table[key] is not None and v != table[key]:
+          fail.append(('wrong_effect:' if kind == 'write' else 'wrong_version:') + name + '/' + key)
+    if Counter(e.effects) != Counter(required.effects):
+      fail.append('external_effect:' + name)
+    for key, v in e.reads:
+      if v is None:
+        continue
+      if key not in state:
+        unknown.append('unobserved_source:' + key)
+      elif state[key] is not None and state[key] != v:
+        missing.append('stale_read:' + name + '/' + key)
+    state.update(e.writes)
+    seen.add(name)
+  return decision(fail, unknown, tuple(expected) != order)
 
 def name(op):
-    return json.dumps(list(op), separators=(',', ':'), ensure_ascii=False)
-
+  return json.dumps(list(op), separators=(',', ':'), ensure_ascii=False)
 
 def op_check(required, observed, grant, ordered=()):
 
-    def event(x):
-        id = name(x)
-        return Event(id, writes=((id, 'written'),))
-    normal = sorted(required)
-    barrier = [(a, b) for a in normal if a[0] == 'a' for b in normal if b[0] == 'b']
-    edges = tuple(((name(a), name(b)) for a, b in [*barrier, *ordered]))
-    policy = Contract(
-        tuple(map(event, normal)),
-        edges,
-        permitted=frozenset(map(name, grant)),
-        protected=frozenset([name(('protected', 'guard'))])
-    )
-    return check(policy, tuple(map(event, observed)))
+  def event(x):
+    id = name(x)
+    return Event(id, writes=((id, 'written'),))
+  normal = sorted(required)
+  barrier = [(a, b) for a in normal if a[0] == 'a' for b in normal if b[0] == 'b']
+  edges = tuple(((name(a), name(b)) for a, b in [*barrier, *ordered]))
+  policy = Contract(
+    tuple(map(event, normal)),
+    edges,
+    permitted=frozenset(map(name, grant)),
+    protected=frozenset([name(('protected', 'guard'))])
+  )
+  return check(policy, tuple(map(event, observed)))
