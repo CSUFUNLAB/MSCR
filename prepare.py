@@ -28,8 +28,8 @@ def main():
     dest.mkdir(parents=True)
     with tarfile.open(fileobj=io.BytesIO(archive)) as files:
         files.extractall(dest, filter='data')
-    for pattern in ('src/**/*.py', 'run.ps1', 'run.sh', 'run_experiment.py', 'reproduce.py',
-                    'pyproject.toml', 'requirements*.txt', 'README.md'):
+    for pattern in ('src/**/*.py', 'run_experiment.py', 'reproduce.py',
+                    'pyproject.toml', 'requirements.txt', 'README.md'):
         for f in ROOT.glob(pattern):
             if not f.is_file() or f.is_symlink():
                 continue

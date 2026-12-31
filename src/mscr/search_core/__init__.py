@@ -1,1 +1,1 @@
-"""Original v1 sufficient-anchor, evaluation and contraction contracts."""
+"""Execution-tested anchor acquisition and bounded contraction."""
